@@ -19,6 +19,7 @@ pub(crate) fn load_entries_with_context(cx: &LoadContext<'_>) -> Result<Vec<Load
     load_entries_for_context(
         cx,
         &paths::paths(cx.options.pi_path, cx.options.pi_agent_dir)?,
+        &[],
         "pi",
     )
 }
@@ -26,16 +27,22 @@ pub(crate) fn load_entries_with_context(cx: &LoadContext<'_>) -> Result<Vec<Load
 pub(crate) fn load_named_store_entries(
     cx: &LoadContext<'_>,
     store_paths: &[PathBuf],
+    excluded_paths: &[PathBuf],
     store_name: &str,
 ) -> Result<Vec<LoadedEntry>> {
-    load_entries_for_context(cx, store_paths, store_name)
+    load_entries_for_context(cx, store_paths, excluded_paths, store_name)
 }
 
 fn load_entries_for_context(
     cx: &LoadContext<'_>,
     paths: &[PathBuf],
+    excluded_paths: &[PathBuf],
     store_name: &str,
 ) -> Result<Vec<LoadedEntry>> {
+    let canonical_excluded_paths = excluded_paths
+        .iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| normalize_path(path)))
+        .collect::<Vec<_>>();
     let pricing = cx.pricing.table(cx.shared.mode);
     let shared = cx.shared;
     let stale = cx.stale_files();
@@ -45,6 +52,15 @@ fn load_entries_for_context(
         let mut files = Vec::new();
         collect_files_with_extension(path, "jsonl", &mut files, cx.diagnostics);
         // NOTE(2026-09-15, #1714): pi-subagents writes debug transcripts under `subagent-artifacts/` that copy calls without their session header or entry IDs. Skip that directory and retain the primary `run-*/` child sessions.
+        if !canonical_excluded_paths.is_empty() {
+            // Explicit store ownership wins inside a broader automatic root.
+            files.retain(|file| {
+                let canonical_file = file.canonicalize().unwrap_or_else(|_| normalize_path(file));
+                !canonical_excluded_paths
+                    .iter()
+                    .any(|excluded| paths_overlap(&canonical_file, excluded))
+            });
+        }
         files.retain(|file| !is_subagent_artifact_transcript(file));
         let loaded = read_typed_units(&files, shared.single_thread, cx.diagnostics, |file| {
             // NOTE(2026-11-23, #2531): A stale session's header keeps its forks' lineage valid, so a live grandchild still suppresses what it replays from its live parent. Only the header is read, and the records a child replays from that session predate the window.
@@ -245,6 +261,10 @@ fn resolve_session_id(
 fn is_subagent_artifact_transcript(path: &Path) -> bool {
     path.components()
         .any(|component| component.as_os_str().to_string_lossy() == "subagent-artifacts")
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left == right || left.starts_with(right) || right.starts_with(left)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

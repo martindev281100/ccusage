@@ -10,7 +10,7 @@ mod paths;
 #[cfg(test)]
 mod report;
 
-pub use paths::{named_store_paths, paths as default_paths};
+pub use paths::{named_store_paths, omp_default_paths, paths as default_paths};
 
 pub struct Pi;
 
@@ -40,13 +40,26 @@ pub fn run(args: AgentCommandArgs) -> Result<()> {
 pub struct NamedStore {
     name: &'static str,
     paths: Vec<std::path::PathBuf>,
+    excluded_paths: Vec<std::path::PathBuf>,
 }
 
 impl NamedStore {
     /// `paths` are the store's session directories, as
     /// [`named_store_paths`] resolves them.
     pub fn new(name: &'static str, paths: Vec<std::path::PathBuf>) -> Self {
-        Self { name, paths }
+        Self {
+            name,
+            paths,
+            excluded_paths: Vec::new(),
+        }
+    }
+
+    /// Exclude owned subtrees inside `paths`. Automatic OMP discovery uses
+    /// this when an explicit Pi-format store owns one project under a broader
+    /// discovered OMP root.
+    pub fn with_excluded_paths(mut self, excluded_paths: Vec<std::path::PathBuf>) -> Self {
+        self.excluded_paths = excluded_paths;
+        self
     }
 }
 
@@ -61,7 +74,7 @@ impl EntrySource for NamedStore {
     }
 
     fn load_entries(&self, cx: &LoadContext<'_>) -> Result<Vec<LoadedEntry>> {
-        loader::load_named_store_entries(cx, &self.paths, self.name)
+        loader::load_named_store_entries(cx, &self.paths, &self.excluded_paths, self.name)
     }
 }
 

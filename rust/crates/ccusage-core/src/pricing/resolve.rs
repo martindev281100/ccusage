@@ -965,7 +965,8 @@ impl PricingMap {
         winner.map(|(_, found)| found)
     }
 
-    pub(super) fn has_user_override(&self, model: &str) -> bool {
+    /// Whether a user-configured pricing override labels this exact model key.
+    pub fn has_user_override(&self, model: &str) -> bool {
         self.overrides
             .label_id(model, &Candidate::default())
             .is_some()

@@ -103,12 +103,15 @@ fn sorting_row(period: &str, agent: &'static str, cost: f64) -> SourceRow {
 
 #[test]
 fn sources_start_loading_in_registry_order() {
-    let shared = SharedArgs::default();
-    let sources = run_sources(&shared, &NO_SOURCES).unwrap();
-    let pricing = BTreeMap::new();
-    let specs = load_specs(LoadKind::Day, &sources, &pricing);
-    let agents = specs.iter().map(|spec| spec.agent).collect::<Vec<_>>();
-    assert_eq!(agents, BUILT_IN_AGENT_NAMES);
+    let fixture = fs_fixture!({});
+    isolated_source_environment(&fixture).run(|| {
+        let shared = SharedArgs::default();
+        let sources = run_sources(&shared, &NO_SOURCES).unwrap();
+        let pricing = BTreeMap::new();
+        let specs = load_specs(LoadKind::Day, &sources, &pricing);
+        let agents = specs.iter().map(|spec| spec.agent).collect::<Vec<_>>();
+        assert_eq!(agents, BUILT_IN_AGENT_NAMES);
+    });
 }
 
 #[test]
@@ -337,6 +340,8 @@ fn isolated_source_environment_with_pi_agent_dir(
             "PI_AGENT_DIR",
             Some(fixture.path(pi_agent_dir).into_os_string()),
         ),
+        ("PI_CONFIG_DIR", None),
+        ("PI_CODING_AGENT_DIR", None),
         ("GOOSE_PATH_ROOT", None),
         (
             "OPENCLAW_DIR",
@@ -1287,6 +1292,223 @@ fn load_rows_includes_named_pi_store_through_production_wiring() {
         assert_eq!(result.rows[0].models_used, vec!["[omp] gpt-5"]);
         assert_eq!(result.rows[0].input_tokens, 30);
         assert_eq!(result.rows[0].output_tokens, 40);
+    })
+}
+
+#[test]
+fn load_rows_discovers_omp_default_and_profile_stores() {
+    ccusage_test_support::install_pricing_snapshots();
+    let fixture = fs_fixture!({
+        ".omp/agent/sessions/project-a/agent_omp-session.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30,"output":40}}}"#,
+        ".omp/profiles/work/agent/sessions/project-b/agent_work-session.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":10,"output":20}}}"#,
+    });
+    isolated_source_environment_with_pi_agent_dir(&fixture, "empty-default").run(|| {
+        let shared = SharedArgs {
+            json: true,
+            mode: crate::cli::CostMode::Display,
+            offline: true,
+            timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+            since: Some("20990102".parse().unwrap()),
+            until: Some("20990102".parse().unwrap()),
+            ..SharedArgs::default()
+        };
+
+        let result = load_rows(
+            AgentReportKind::Daily,
+            &shared,
+            &NO_SOURCES,
+            WeekDay::Monday,
+        )
+        .unwrap();
+
+        assert!(result.detected_agents.contains(&"omp"));
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].agents().map(<[_]>::to_vec),
+            Some(vec!["omp"])
+        );
+        assert_eq!(result.rows[0].input_tokens, 40);
+        assert_eq!(result.rows[0].output_tokens, 60);
+        assert_eq!(result.rows[0].models_used, vec!["[omp] gpt-5"]);
+    })
+}
+
+#[test]
+fn automatic_omp_roots_share_fork_replay_dedupe() {
+    ccusage_test_support::install_pricing_snapshots();
+    let fixture = fs_fixture!({});
+    let parent_path = fixture.write_file(
+        ".omp/agent/sessions/project-a/20990102000000_parent.jsonl",
+        concat!(
+            r#"{"type":"session","id":"parent","timestamp":"2099-01-02T00:00:00.000Z"}"#,
+            "\n",
+            r#"{"type":"message","id":"a1","parentId":null,"timestamp":"2099-01-02T00:00:01.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30,"output":40}}}"#,
+            "\n"
+        ),
+    );
+    fixture.write_file(
+        ".omp/profiles/work/agent/sessions/project-a/20990102000100_child.jsonl",
+        format!(
+            concat!(
+                r#"{{"type":"session","id":"child","timestamp":"2099-01-02T00:01:00.000Z","parentSession":"{parent}"}}"#,
+                "\n",
+                r#"{{"type":"message","id":"a1","parentId":null,"timestamp":"2099-01-02T00:00:01.000Z","message":{{"role":"assistant","model":"gpt-5","usage":{{"input":30,"output":40}}}}}}"#,
+                "\n",
+                r#"{{"type":"message","id":"b1","parentId":"a1","timestamp":"2099-01-02T00:01:01.000Z","message":{{"role":"assistant","model":"gpt-5","usage":{{"input":10,"output":20}}}}}}"#,
+                "\n"
+            ),
+            parent = parent_path.display()
+        ),
+    );
+    isolated_source_environment_with_pi_agent_dir(&fixture, "empty-default").run(|| {
+        let shared = SharedArgs {
+            json: true,
+            mode: crate::cli::CostMode::Display,
+            offline: true,
+            timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+            since: Some("20990102".parse().unwrap()),
+            until: Some("20990102".parse().unwrap()),
+            ..SharedArgs::default()
+        };
+
+        let result = load_rows(
+            AgentReportKind::Daily,
+            &shared,
+            &NO_SOURCES,
+            WeekDay::Monday,
+        )
+        .unwrap();
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].input_tokens, 40);
+        assert_eq!(result.rows[0].output_tokens, 60);
+    })
+}
+#[test]
+fn an_explicit_omp_store_disables_automatic_omp_discovery() {
+    ccusage_test_support::install_pricing_snapshots();
+    let fixture = fs_fixture!({
+        ".omp/agent/sessions/project-a/agent_auto.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":100,"output":100}}}"#,
+        "manual/sessions/project-b/agent_manual.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30,"output":40}}}"#,
+    });
+    isolated_source_environment_with_pi_agent_dir(&fixture, "empty-default").run(|| {
+        let shared = SharedArgs {
+            json: true,
+            mode: crate::cli::CostMode::Display,
+            offline: true,
+            timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+            since: Some("20990102".parse().unwrap()),
+            until: Some("20990102".parse().unwrap()),
+            pi_stores: vec![NamedPiStore {
+                name: "omp".to_string(),
+                path: fixture
+                    .path("manual/sessions")
+                    .to_string_lossy()
+                    .into_owned(),
+            }],
+            ..SharedArgs::default()
+        };
+
+        let result = load_rows(
+            AgentReportKind::Daily,
+            &shared,
+            &NO_SOURCES,
+            WeekDay::Monday,
+        )
+        .unwrap();
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].input_tokens, 30);
+        assert_eq!(result.rows[0].output_tokens, 40);
+    })
+}
+
+#[test]
+fn automatic_omp_discovery_excludes_a_nested_configured_store() {
+    ccusage_test_support::install_pricing_snapshots();
+    let fixture = fs_fixture!({
+        ".omp/agent/sessions/project-a/agent_manual.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30,"output":40}}}"#,
+        ".omp/agent/sessions/project-b/agent_auto.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":10,"output":20}}}"#,
+    });
+    isolated_source_environment_with_pi_agent_dir(&fixture, "empty-default").run(|| {
+        let shared = SharedArgs {
+            json: true,
+            mode: crate::cli::CostMode::Display,
+            offline: true,
+            timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+            since: Some("20990102".parse().unwrap()),
+            until: Some("20990102".parse().unwrap()),
+            pi_stores: vec![NamedPiStore {
+                name: "manual".to_string(),
+                path: fixture
+                    .path(".omp/agent/sessions/project-a")
+                    .to_string_lossy()
+                    .into_owned(),
+            }],
+            ..SharedArgs::default()
+        };
+
+        let result = load_rows(
+            AgentReportKind::Daily,
+            &shared,
+            &NO_SOURCES,
+            WeekDay::Monday,
+        )
+        .unwrap();
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].input_tokens, 40);
+        assert_eq!(result.rows[0].output_tokens, 60);
+        let breakdowns = result.rows[0].agent_breakdowns().unwrap();
+        assert_eq!(
+            breakdowns
+                .iter()
+                .map(|row| (row.agent, row.input_tokens, row.output_tokens))
+                .collect::<Vec<_>>(),
+            vec![("manual", 30, 40), ("omp", 10, 20)]
+        );
+    })
+}
+
+#[test]
+fn automatic_omp_discovery_yields_to_a_configured_store_at_the_same_root() {
+    ccusage_test_support::install_pricing_snapshots();
+    let fixture = fs_fixture!({
+        ".omp/agent/sessions/project-a/agent_manual.jsonl": r#"{"type":"message","timestamp":"2099-01-02T00:00:00.000Z","message":{"role":"assistant","model":"gpt-5","usage":{"input":30,"output":40}}}"#,
+    });
+    isolated_source_environment_with_pi_agent_dir(&fixture, "empty-default").run(|| {
+        let shared = SharedArgs {
+            json: true,
+            mode: crate::cli::CostMode::Display,
+            offline: true,
+            timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+            since: Some("20990102".parse().unwrap()),
+            until: Some("20990102".parse().unwrap()),
+            pi_stores: vec![NamedPiStore {
+                name: "manual".to_string(),
+                path: fixture
+                    .path(".omp/agent/sessions")
+                    .to_string_lossy()
+                    .into_owned(),
+            }],
+            ..SharedArgs::default()
+        };
+
+        let result = load_rows(
+            AgentReportKind::Daily,
+            &shared,
+            &NO_SOURCES,
+            WeekDay::Monday,
+        )
+        .unwrap();
+
+        assert!(!result.detected_agents.contains(&"omp"));
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            result.rows[0].agents().map(<[_]>::to_vec),
+            Some(vec!["manual"])
+        );
+        assert_eq!(result.rows[0].input_tokens, 30);
     })
 }
 

@@ -745,6 +745,56 @@ fn skips_full_omp_fork_copies_of_a_parent_with_an_abandoned_branch() {
 }
 
 #[test]
+fn skips_full_omp_fork_copies_when_the_child_leaf_is_cleared() {
+    let fixture = Fixture::new();
+    let store = fixture.create_dir_all("store");
+    let copied = [
+        omp_user_line("u1", None, "2026-01-01T10:00:01.000Z"),
+        linked_usage_line_with_cost(
+            "a1",
+            Some("u1"),
+            "2026-01-01T10:00:05.000Z",
+            1000,
+            Some(0.5),
+        ),
+    ];
+    fixture.write_file(
+        "store/--work--/2026-01-01T10-00-00-000Z_parent.jsonl",
+        [
+            omp_title_line(),
+            omp_session_line("parent", "2026-01-01T10:00:00.000Z", None),
+        ]
+        .into_iter()
+        .chain(copied.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n"),
+    );
+    fixture.write_file(
+        "store/--other--/2026-01-01T11-00-00-000Z_fork.jsonl",
+        [
+            omp_title_line(),
+            omp_session_line("fork", "2026-01-01T11:00:00.000Z", Some("parent")),
+        ]
+        .into_iter()
+        .chain(copied)
+        .chain([json!({
+            "type": "reset_boundary",
+            "id": "r1",
+            "parentId": "a1",
+            "activeLeafId": null,
+            "timestamp": "2026-01-01T11:00:01.000Z",
+        })
+        .to_string()])
+        .collect::<Vec<_>>()
+        .join("\n"),
+    );
+
+    let entries = load_store(&SharedArgs::default(), vec![store]);
+
+    assert_eq!(sessions_and_inputs(&entries), [("parent", 1000)]);
+}
+
+#[test]
 fn skips_the_copied_active_parent_branch_after_an_abandoned_sibling() {
     let fixture = Fixture::new();
     let parent = fixture.write_file(

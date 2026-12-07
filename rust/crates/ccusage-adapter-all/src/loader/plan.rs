@@ -38,7 +38,9 @@ pub(super) fn run_sources<'a>(
     for store in resolve_named_pi_store_paths(&shared.pi_stores, default_pi)? {
         let name = Box::leak(store.name.into_boxed_str());
         run_sources.push(RunSource {
-            source: RunSourceKind::Named(pi::NamedStore::new(name, store.paths)),
+            source: RunSourceKind::Named(
+                pi::NamedStore::new(name, store.paths).with_excluded_paths(store.excluded_paths),
+            ),
             shared,
             options: SourceOptions::default(),
         });

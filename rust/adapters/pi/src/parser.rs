@@ -1,7 +1,7 @@
 use ccusage_core::cost::PriceTable;
 use ccusage_core::{
-    cost::{EntryPricing, UsageGranularity, price_entry},
-    pricing::AgentModel,
+    cost::{EntryPricing, UsageGranularity},
+    pricing::{AgentModel, MatchKind},
 };
 use std::{
     ops::ControlFlow,
@@ -16,7 +16,11 @@ use serde_json::Value;
 use crate::{
     LoadedEntry, TokenUsageRaw, cli::CostMode, date_at, fast::LinePrefilter, stored_cost_for_mode,
 };
-use ccusage_adapter_common::{json, jsonl, units::UnitError};
+use ccusage_adapter_common::{
+    billing::{host_provider, price_entry_for_provider},
+    json, jsonl,
+    units::UnitError,
+};
 use ccusage_core::{Diagnostics, Skip, SkipKind};
 
 mod replay;
@@ -34,9 +38,14 @@ struct PiLine {
     message: Option<PiMessage>,
     #[serde(default, deserialize_with = "jsonl::non_empty_string")]
     model: Option<String>,
+    #[serde(default, deserialize_with = "jsonl::non_empty_string")]
+    provider: Option<String>,
+    #[serde(default, deserialize_with = "jsonl::non_empty_string")]
+    api: Option<String>,
+    #[serde(default, deserialize_with = "jsonl::non_empty_string")]
+    role: Option<String>,
     usage: Option<PiUsage>,
 }
-
 #[derive(Debug, Deserialize)]
 struct PiHeaderLine {
     #[serde(default, deserialize_with = "jsonl::non_empty_string")]
@@ -89,17 +98,34 @@ struct PiEntryLink {
         deserialize_with = "jsonl::non_empty_string"
     )]
     custom_type: Option<String>,
+    #[serde(
+        rename = "activeLeafId",
+        default,
+        deserialize_with = "deserialize_present_json_value"
+    )]
+    active_leaf_id: Option<Value>,
 }
 
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
 #[derive(Debug, Deserialize)]
 struct PiMessage {
     #[serde(default, deserialize_with = "jsonl::non_empty_string")]
     role: Option<String>,
     #[serde(default, deserialize_with = "jsonl::non_empty_string")]
     model: Option<String>,
+    #[serde(default, deserialize_with = "jsonl::non_empty_string")]
+    provider: Option<String>,
+    #[serde(default, deserialize_with = "jsonl::non_empty_string")]
+    api: Option<String>,
     usage: Option<PiUsage>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 struct PiUsage {
     #[serde(default, deserialize_with = "jsonl::lenient_u64")]
@@ -142,6 +168,9 @@ pub(crate) struct PiSessionHeader {
 struct PiUsageSignature {
     timestamp: crate::TimestampMs,
     model: Option<String>,
+    provider: Option<String>,
+    api: Option<String>,
+    role: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
     cache_creation_input_tokens: u64,
@@ -155,6 +184,9 @@ impl PiUsageSignature {
         let Self {
             timestamp,
             model,
+            provider,
+            api,
+            role,
             input_tokens,
             output_tokens,
             cache_creation_input_tokens,
@@ -164,6 +196,9 @@ impl PiUsageSignature {
         } = self;
         *timestamp == other.timestamp
             && *model == other.model
+            && *provider == other.provider
+            && *api == other.api
+            && *role == other.role
             && *input_tokens == other.input_tokens
             && *output_tokens == other.output_tokens
             && *cache_creation_input_tokens == other.cache_creation_input_tokens
@@ -226,7 +261,7 @@ impl PiSessionData {
         };
         match &self.replay_usage_path {
             PiReplayUsagePath::Linear => Some(linear_prefix()),
-            // NOTE(2026-12-03, omp 19.4.1, #2629): omp forks copy the whole parent file in order, abandoned branches included, while pi forks copy only the active branch. Both matches require every record up to the fork timestamp in order, so the longer one is the copied prefix.
+            // NOTE(2026-12-03, omp 19.4.1, #2629): full omp forks copy the whole parent file in order, abandoned branches included, while branched Pi-format copies keep only the active branch. Both matches require every record up to the fork timestamp in order, so the longer one is the copied prefix.
             PiReplayUsagePath::Active(indices) => Some(
                 matching_replay_prefix(
                     child_usage(),
@@ -351,9 +386,10 @@ fn read_session_file_data_with_context(
             return;
         };
         let number = line.number();
-        let Some((raw_model, usage_value)) = pi_call_usage(&record) else {
+        let Some(call) = pi_call_usage(&record) else {
             return;
         };
+        let usage_value = call.usage;
         let input = usage_value.input;
         let output = usage_value.output;
         let cache_read = usage_value.cache_read;
@@ -393,7 +429,19 @@ fn read_session_file_data_with_context(
             ));
             return;
         };
-        let raw_model = raw_model.map(str::to_owned);
+        let raw_model = call.model.map(str::to_owned);
+        let raw_provider = call.provider.map(str::to_owned);
+        let raw_api = call.api.map(str::to_owned);
+        let raw_role = call.role.map(str::to_owned);
+        let provider_model =
+            raw_model
+                .as_deref()
+                .zip(raw_provider.as_deref())
+                .map(|(model, provider)| {
+                    let provider =
+                        host_provider(provider).map_or_else(|| provider.to_owned(), str::to_owned);
+                    format!("{provider}/{model}")
+                });
         let display_cost = usage_value.cost.as_ref().and_then(|cost| cost.total);
         let identity = raw_model
             .as_deref()
@@ -401,21 +449,35 @@ fn read_session_file_data_with_context(
         let override_candidate = identity
             .as_ref()
             .and_then(|model| model.overriding_candidate(pricing.as_map()));
-        let candidates: Vec<_> = override_candidate
+        let candidates: Vec<_> = provider_model
+            .as_deref()
+            .map(|model| [(model, MatchKind::StrictExact)])
             .into_iter()
+            .flatten()
             .chain(identity.iter().flat_map(AgentModel::candidates))
             .collect();
-        let source_cost = source_cost_for_mode(display_cost, mode, override_candidate.is_some());
-        let priced = price_entry(
+        let has_provider_override = provider_model
+            .as_deref()
+            .zip(pricing.as_map())
+            .is_some_and(|(model, pricing)| pricing.has_user_override(model));
+        let source_cost = source_cost_for_mode(
+            display_cost,
+            mode,
+            override_candidate.is_some() || has_provider_override,
+        );
+        let priced = price_entry_for_provider(
             EntryPricing {
                 granularity: UsageGranularity::Request,
                 usage,
                 reasoning_tokens: 0,
-                reported_model: identity.as_ref().map(AgentModel::display),
+                reported_model: provider_model
+                    .as_deref()
+                    .or_else(|| identity.as_ref().map(AgentModel::display)),
                 candidates: &candidates,
                 stored_cost: source_cost,
                 timestamp: Some(timestamp),
             },
+            raw_provider.as_deref(),
             pricing,
         );
         let cost = priced.cost;
@@ -425,6 +487,9 @@ fn read_session_file_data_with_context(
             signature: PiUsageSignature {
                 timestamp,
                 model: raw_model.clone(),
+                provider: raw_provider.clone(),
+                api: raw_api.clone(),
+                role: raw_role.clone(),
                 input_tokens: usage.input_tokens,
                 output_tokens: additional.replay_counts(usage.output_tokens).0,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
@@ -511,23 +576,37 @@ fn is_title_line(line: &[u8]) -> bool {
 
 const MODEL_USAGE: &str = "model_usage";
 
-fn pi_call_usage(record: &PiLine) -> Option<(Option<&str>, &PiUsage)> {
+struct PiCallUsage<'a> {
+    model: Option<&'a str>,
+    provider: Option<&'a str>,
+    api: Option<&'a str>,
+    role: Option<&'a str>,
+    usage: &'a PiUsage,
+}
+
+fn pi_call_usage(record: &PiLine) -> Option<PiCallUsage<'_>> {
     match record.r#type.as_deref() {
         None | Some("message") => {
             let message = record
                 .message
                 .as_ref()
                 .filter(|message| message.role.as_deref() == Some("assistant"))?;
-            message
-                .usage
-                .as_ref()
-                .map(|usage| (message.model.as_deref(), usage))
+            message.usage.as_ref().map(|usage| PiCallUsage {
+                model: message.model.as_deref(),
+                provider: record.provider.as_deref().or(message.provider.as_deref()),
+                api: record.api.as_deref().or(message.api.as_deref()),
+                role: message.role.as_deref(),
+                usage,
+            })
         }
         // NOTE(2026-12-05, omp 19.4.1, #2636): omp journals off-transcript calls such as title generation and judges as `model_usage` entries with top-level `model` and `usage`, and its stats count them as assistant calls. A `/tan` clone zeroes their cost like assistant messages, so they join the same fork-replay matching.
-        Some(MODEL_USAGE) => record
-            .usage
-            .as_ref()
-            .map(|usage| (record.model.as_deref(), usage)),
+        Some(MODEL_USAGE) => record.usage.as_ref().map(|usage| PiCallUsage {
+            model: record.model.as_deref(),
+            provider: record.provider.as_deref(),
+            api: record.api.as_deref(),
+            role: record.role.as_deref(),
+            usage,
+        }),
         Some(_) => None,
     }
 }

@@ -1,10 +1,15 @@
-# pi-agent Source
+# Pi-Agent and Oh My Pi Sources
 
-Data source:
+Data sources:
 
 ```text
-${PI_AGENT_DIR:-~/.pi/agent/sessions/}
+pi-agent: ${PI_AGENT_DIR:-~/.pi/agent/sessions/}
+Oh My Pi (unified reports): ~/.omp/agent/sessions/
 ```
+
+Unified reports also discover Oh My Pi sessions automatically as agent `omp`; raw model labels use the `[omp] ` prefix. This does not add a `ccusage omp` command: `ccusage pi ...` remains focused on pi-agent.
+
+`PI_CONFIG_DIR` defaults to `.omp` and is joined under `$HOME`; a leading slash in its value does not make it absolute. Unified reports include the default agent directory at `<config-root>/agent/sessions/`. `PI_CODING_AGENT_DIR` adds another agent root, with `sessions/` appended; relative values resolve from the current working directory. Existing profile roots under `<config-root>/profiles/<name>/agent/sessions/` are included. On Linux and macOS, an existing `$XDG_DATA_HOME/omp` also contributes `sessions/` and existing `profiles/<name>/sessions/` roots, even when `PI_CODING_AGENT_DIR` is set.
 
 Commands:
 
@@ -22,11 +27,13 @@ Counted records: assistant messages
 omp `model_usage` entries (`{"type":"model_usage","model",...,"usage"}`), which
 omp writes for model calls outside the transcript such as title generation and
 judges. Both read tokens and `usage.cost.total` the same way, and both take part
-in the fork-replay matching below.
+in the fork-replay matching below. When a record carries `provider` and `model`,
+the `provider/model` pair is tried for exact provider-specific pricing before
+the bare model fallback.
 
 Cost rules: `--mode display` uses the `usage.cost.total` value from the session.
 In the default `auto` mode, an explicit `pricingOverrides` entry for the
-prefixed or bare model name recalculates cost from tokens, even when the session
+prefixed, bare, or provider-qualified model name recalculates cost from tokens, even when the session
 contains a display cost of zero. Without an override, Auto keeps a valid stored
 cost and calculates from tokens only when that cost is missing or invalid.
 
@@ -39,19 +46,20 @@ project directory called `sessions`. `--pi-agent-dir` and
 first directory beneath the store root; files directly in the root have project
 `unknown`.
 
-Forked session files may replay the usage history of their parent. For Pi's
-tree-format sessions, the parent candidate follows the root-to-leaf path ending
-at the final physical entry rather than physical JSONL order; abandoned sibling
-and disconnected-root branches stay counted in the parent. omp forks copy the
-whole parent file instead, so the parent's physical JSONL order is also tried and
-the longer matching prefix is removed. The candidate includes only raw records at
-or before the child fork timestamp. The loader removes only a
-leading prefix that matches that candidate,
-and only when the parent file was discovered in the same store. A `parentSession`
+Forked session files may replay the usage history of their parent. For linked
+tree-format sessions, the parent candidate follows the active root-to-leaf path
+rather than physical JSONL order; `activeLeafId` replays omp's leaf selection,
+with a missing reference falling back to the newest self-selecting entry.
+Abandoned sibling and disconnected-root branches stay counted in the parent.
+Full omp forks copy the whole parent file, so the parent's physical JSONL order
+is also tried and the longer matching prefix is removed. The candidate includes
+only raw records at or before the child fork timestamp. The loader removes only
+a leading prefix that matches that candidate, and only when the parent file was
+discovered in the same store. A `parentSession`
 value that matches no discovered file and holds no directory component resolves
 to the session header with that `id`, which is how omp names a fork's parent; a
 fixed-width `title` line before the session header does not hide the header.
-Matching includes the timestamp, model, all token fields, the effective
+Matching includes the provider, API, role, timestamp, model, all token fields, the effective
 total-token fallback, and the effective billed cost in Display or Auto mode.
 omp `/tan` clones copy the parent with zero cost, so records inside their
 inherited prefix match without the billed cost. The prefix ends at the header's

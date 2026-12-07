@@ -1,4 +1,4 @@
-use ccusage_core::pricing::MatchKind;
+use ccusage_core::{cost::price_entry, pricing::MatchKind};
 
 use super::*;
 use ccusage_test_support::fs_fixture;
@@ -804,4 +804,152 @@ fn ignores_usage_outside_assistant_messages_and_model_usage_entries() {
             .collect::<Vec<_>>(),
         [7]
     );
+}
+
+#[test]
+fn prefers_exact_provider_pricing_for_assistant_metadata() {
+    ccusage_test_support::install_pricing_snapshots();
+    let fixture = fs_fixture!({
+        "sessions/project-a/agent_session-a.jsonl": r#"{"type":"message","timestamp":"2026-01-02T00:00:00.000Z","message":{"role":"assistant","model":"shared-model","provider":"provider-a","api":"api-a","usage":{"input":1000,"output":2000,"cost":{"total":0}}}}"#,
+    });
+    let file = fixture.path("sessions/project-a/agent_session-a.jsonl");
+    let bare_model = "shared-model".to_string();
+    let provider_model = "provider-a/shared-model".to_string();
+    let bare_override = crate::cli::PricingOverride {
+        input_cost_per_token: Some(0.001),
+        output_cost_per_token: Some(0.001),
+        ..Default::default()
+    };
+    let provider_override = crate::cli::PricingOverride {
+        input_cost_per_token: Some(0.002),
+        output_cost_per_token: Some(0.003),
+        ..Default::default()
+    };
+    let pricing = ccusage_core::PricingMap::load_with_overrides(
+        true,
+        false,
+        [
+            (&bare_model, &bare_override),
+            (&provider_model, &provider_override),
+        ],
+    );
+
+    let entries = read_session_file_for_store(
+        &file,
+        &fixture.path("sessions"),
+        &jiff::tz::TimeZone::UTC,
+        CostMode::Auto,
+        PriceTable::Auto(&pricing),
+        "omp",
+    )
+    .unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].model.as_deref(), Some("[omp] shared-model"));
+    assert_eq!(entries[0].cost, 8.0);
+    assert_eq!(entries[0].missing_pricing_model, None);
+}
+
+#[test]
+fn active_leaf_id_selects_the_replay_branch_instead_of_the_last_entry() {
+    let fixture = fs_fixture!({
+        "sessions/project-a/agent_session-a.jsonl": [
+            r#"{"type":"session","id":"session-a","timestamp":"2026-01-02T00:00:00.000Z"}"#,
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-02T00:00:01.000Z","message":{"role":"user","content":"hello"}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-02T00:00:02.000Z","message":{"role":"assistant","model":"test-model","usage":{"input":10,"output":1}}}"#,
+            r#"{"type":"message","id":"b1","parentId":"u1","timestamp":"2026-01-02T00:00:03.000Z","message":{"role":"assistant","model":"test-model","usage":{"input":20,"output":2}}}"#,
+            r#"{"type":"custom","id":"c1","parentId":"b1","activeLeafId":"a1","timestamp":"2026-01-02T00:00:04.000Z"}"#,
+        ]
+        .join("\n"),
+    });
+    let file = fixture.path("sessions/project-a/agent_session-a.jsonl");
+
+    let data = read_session_file_data_for_store_with_diagnostics(
+        &file,
+        &fixture.path("sessions"),
+        &jiff::tz::TimeZone::UTC,
+        CostMode::Display,
+        PriceTable::Display,
+        "omp",
+        &Diagnostics::new("omp"),
+    )
+    .unwrap();
+
+    let PiReplayUsagePath::Active(indices) = &data.replay_usage_path else {
+        panic!("linked OMP entries should select an active replay path");
+    };
+    assert_eq!(
+        indices
+            .iter()
+            .map(|index| data.usage[*index].entry_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("a1")]
+    );
+}
+
+#[test]
+fn missing_active_leaf_id_falls_back_to_the_newest_unmarked_entry() {
+    let fixture = fs_fixture!({
+        "sessions/project-a/agent_session-a.jsonl": [
+            r#"{"type":"session","id":"session-a","timestamp":"2026-01-02T00:00:00.000Z"}"#,
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-02T00:00:01.000Z","message":{"role":"user","content":"hello"}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-02T00:00:02.000Z","message":{"role":"assistant","model":"test-model","usage":{"input":10,"output":1}}}"#,
+            r#"{"type":"message","id":"b1","parentId":"u1","timestamp":"2026-01-02T00:00:03.000Z","message":{"role":"assistant","model":"test-model","usage":{"input":20,"output":2}}}"#,
+            r#"{"type":"custom","id":"c1","parentId":"b1","activeLeafId":"missing","timestamp":"2026-01-02T00:00:04.000Z"}"#,
+        ]
+        .join("\n"),
+    });
+    let file = fixture.path("sessions/project-a/agent_session-a.jsonl");
+
+    let data = read_session_file_data_for_store_with_diagnostics(
+        &file,
+        &fixture.path("sessions"),
+        &jiff::tz::TimeZone::UTC,
+        CostMode::Display,
+        PriceTable::Display,
+        "omp",
+        &Diagnostics::new("omp"),
+    )
+    .unwrap();
+
+    let PiReplayUsagePath::Active(indices) = &data.replay_usage_path else {
+        panic!("linked OMP entries should fall back to an active replay path");
+    };
+    assert_eq!(
+        indices
+            .iter()
+            .map(|index| data.usage[*index].entry_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("b1")]
+    );
+}
+
+#[test]
+fn null_active_leaf_id_selects_no_replay_entries() {
+    let fixture = fs_fixture!({
+        "sessions/project-a/agent_session-a.jsonl": [
+            r#"{"type":"session","id":"session-a","timestamp":"2026-01-02T00:00:00.000Z"}"#,
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-02T00:00:01.000Z","message":{"role":"user","content":"hello"}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-01-02T00:00:02.000Z","message":{"role":"assistant","model":"test-model","usage":{"input":10,"output":1}}}"#,
+            r#"{"type":"custom","id":"c1","parentId":"a1","activeLeafId":null,"timestamp":"2026-01-02T00:00:03.000Z"}"#,
+        ]
+        .join("\n"),
+    });
+    let file = fixture.path("sessions/project-a/agent_session-a.jsonl");
+
+    let data = read_session_file_data_for_store_with_diagnostics(
+        &file,
+        &fixture.path("sessions"),
+        &jiff::tz::TimeZone::UTC,
+        CostMode::Display,
+        PriceTable::Display,
+        "omp",
+        &Diagnostics::new("omp"),
+    )
+    .unwrap();
+
+    let PiReplayUsagePath::Active(indices) = &data.replay_usage_path else {
+        panic!("a null active leaf should select an empty replay path");
+    };
+    assert!(indices.is_empty());
 }

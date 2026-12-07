@@ -22,6 +22,32 @@ pub(super) fn matching_replay_prefix<'a>(
         })
         .count()
 }
+enum PiLeafSelection {
+    Cleared,
+    Entry(String),
+    Invalid,
+}
+
+fn entry_leaf_selection(link: &PiEntryLink) -> PiLeafSelection {
+    match &link.active_leaf_id {
+        None => link
+            .id
+            .clone()
+            .map_or(PiLeafSelection::Invalid, PiLeafSelection::Entry),
+        Some(serde_json::Value::Null) => PiLeafSelection::Cleared,
+        Some(serde_json::Value::String(id)) => PiLeafSelection::Entry(id.clone()),
+        Some(_) => PiLeafSelection::Invalid,
+    }
+}
+
+fn self_selected_leaf_id(link: &PiEntryLink) -> Option<&str> {
+    let id = link.id.as_deref()?;
+    match &link.active_leaf_id {
+        None => Some(id),
+        Some(serde_json::Value::String(active_id)) if active_id == id => Some(id),
+        _ => None,
+    }
+}
 
 pub(super) fn replay_usage_path(
     links: Vec<PiEntryLink>,
@@ -34,9 +60,16 @@ pub(super) fn replay_usage_path(
     {
         return PiReplayUsagePath::Linear;
     }
-
+    let leaf_selection = links
+        .last()
+        .map(entry_leaf_selection)
+        .unwrap_or(PiLeafSelection::Invalid);
+    let fallback_leaf_id = links
+        .iter()
+        .rev()
+        .find_map(self_selected_leaf_id)
+        .map(str::to_owned);
     let mut parents_by_id = HashMap::new();
-    let mut leaf_id = None;
     for link in links {
         let Some(id) = link.id else {
             return PiReplayUsagePath::Invalid;
@@ -44,11 +77,18 @@ pub(super) fn replay_usage_path(
         if parents_by_id.insert(id.clone(), link.parent_id).is_some() {
             return PiReplayUsagePath::Invalid;
         }
-        leaf_id = Some(id);
     }
-    // NOTE(2026-08-29, #1662): Pi writes the current leaf last and leaves abandoned siblings earlier in the file. Follow the leaf's parents to identify the replayable branch.
-    let Some(mut entry_id) = leaf_id else {
-        return PiReplayUsagePath::Linear;
+    // NOTE(2026-08-29, #1662): Pi writes the current leaf last and leaves abandoned siblings earlier in the file. omp instead replays the final entry's leaf selection: a missing `activeLeafId` selects the entry itself, `null` clears the leaf, and a captured leaf that no longer exists falls back to the newest self-selecting entry.
+    let mut entry_id = match leaf_selection {
+        PiLeafSelection::Cleared => return PiReplayUsagePath::Active(Vec::new()),
+        PiLeafSelection::Invalid => return PiReplayUsagePath::Invalid,
+        PiLeafSelection::Entry(id) if parents_by_id.contains_key(&id) => id,
+        PiLeafSelection::Entry(_) => {
+            let Some(id) = fallback_leaf_id else {
+                return PiReplayUsagePath::Active(Vec::new());
+            };
+            id
+        }
     };
     if parents_by_id
         .values()

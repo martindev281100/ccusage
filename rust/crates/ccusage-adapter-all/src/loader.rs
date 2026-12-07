@@ -156,6 +156,7 @@ struct BaseRows<R> {
 struct ResolvedNamedPiStore {
     name: String,
     paths: Vec<PathBuf>,
+    excluded_paths: Vec<PathBuf>,
 }
 
 pub(super) fn load_opencode_entries(
